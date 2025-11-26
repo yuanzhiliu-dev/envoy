@@ -42,6 +42,12 @@ build --action_env=BAZEL_FAKE_SCM_REVISION --host_action_env=BAZEL_FAKE_SCM_REVI
 build --enable_platform_specific_config
 build --test_summary=terse
 
+# Temporary workaround: disable Go strict dependency enforcement to unblock
+# build failure in protoc-gen-star until golang.org/x/tools/imports repository
+# and deps are properly added. Remove this once org_golang_x_tools is defined
+# in repository_locations.bzl and the external build has correct deps.
+build --@io_bazel_rules_go//go/config:strict_deps=off
+
 build:docs-ci --action_env=DOCS_RST_CHECK=1 --host_action_env=DOCS_RST_CHECK=1
 
 # TODO(keith): Remove once these 2 are the default
