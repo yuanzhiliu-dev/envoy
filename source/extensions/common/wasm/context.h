@@ -264,7 +264,13 @@ public:
   WasmResult grpcClose(uint32_t token) override;
   WasmResult grpcCancel(uint32_t token) override;
   WasmResult grpcSend(uint32_t token, std::string_view message, bool end_stream) override;
-
+#if defined(SHOPEE)
+  // Redis
+  WasmResult redisInit(std::string_view cluster, std::string_view username,
+                       std::string_view password, int timeout_milliseconds) override;
+  WasmResult redisCall(std::string_view cluster, std::string_view query,
+                       uint32_t* token_ptr) override;
+#endif
   // Envoy specific ABI
   void onResolveDns(uint32_t token, Envoy::Network::DnsResolver::ResolutionStatus status,
                     std::list<Envoy::Network::DnsResponse>&& response);
@@ -313,6 +319,21 @@ protected:
     uint32_t token_;
     Http::AsyncClient::Request* request_;
   };
+
+#if defined(SHOPEE)
+  struct RedisAsyncClientHandler : public Redis::AsyncClient::Callbacks {
+    // Redis::AsyncClient::Callbacks
+    void onSuccess(std::string_view, std::string&& response) override {
+      context_->onRedisCallSuccess(token_, std::move(response));
+    }
+
+    void onFailure(std::string_view) override { context_->onRedisCallFailure(token_); }
+
+    Context* context_;
+    uint32_t token_;
+    Redis::PoolRequest* request_;
+  };
+#endif
 
   struct GrpcCallClientHandler : public Grpc::RawAsyncRequestCallbacks {
     // Grpc::AsyncRequestCallbacks
@@ -364,6 +385,11 @@ protected:
   void onHttpCallSuccess(uint32_t token, Envoy::Http::ResponseMessagePtr&& response);
   void onHttpCallFailure(uint32_t token, Http::AsyncClient::FailureReason reason);
 
+#if defined(SHOPEE)
+  void onRedisCallSuccess(uint32_t token, std::string&& response);
+  void onRedisCallFailure(uint32_t token);
+#endif
+
   void onGrpcCreateInitialMetadata(uint32_t token, Http::RequestHeaderMap& metadata);
   void onGrpcReceiveInitialMetadataWrapper(uint32_t token, Http::HeaderMapPtr&& metadata);
   void onGrpcReceiveWrapper(uint32_t token, ::Envoy::Buffer::InstancePtr response);
@@ -383,6 +409,7 @@ protected:
   // Network callbacks.
   Network::ReadFilterCallbacks* network_read_filter_callbacks_{};
   Network::WriteFilterCallbacks* network_write_filter_callbacks_{};
+
 
   // HTTP callbacks.
   Envoy::Http::StreamDecoderFilterCallbacks* decoder_callbacks_{};
@@ -417,7 +444,10 @@ protected:
 
   // Only available (non-nullptr) during grpcCall and grpcStream.
   Http::RequestHeaderMapPtr grpc_initial_metadata_;
-
+#if defined(SHOPEE)
+  // Only available during onRedisCallResponse.
+  std::string redis_call_response_{};
+#endif
   // Access log state.
   bool access_log_phase_ = false;
   const StreamInfo::StreamInfo* access_log_stream_info_{};
@@ -438,7 +468,9 @@ protected:
   std::map<uint32_t, AsyncClientHandler> http_request_;
   std::map<uint32_t, GrpcCallClientHandler> grpc_call_request_;
   std::map<uint32_t, GrpcStreamClientHandler> grpc_stream_;
-
+#if defined(SHOPEE)
+  std::map<uint32_t, RedisAsyncClientHandler> redis_request_;
+#endif
   // Opaque state.
   absl::flat_hash_map<std::string, std::unique_ptr<StorageObject>> data_storage_;
 

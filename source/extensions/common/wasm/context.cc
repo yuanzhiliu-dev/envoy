@@ -879,6 +879,10 @@ BufferInterface* Context::getBuffer(WasmBufferType type) {
           std::string_view(static_cast<const char*>(body.linearize(body.length())), body.length()));
     }
     return nullptr;
+#if defined(SHOPEE)
+  case WasmBufferType::RedisCallResponse:
+    return buffer_.set(rootContext()->redis_call_response_);
+#endif
   case WasmBufferType::GrpcReceiveBuffer:
     return buffer_.set(rootContext()->grpc_receive_buffer_.get());
   default:
@@ -958,6 +962,103 @@ WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_head
   *token_ptr = token;
   return WasmResult::Ok;
 }
+
+#if defined(SHOPEE)
+WasmResult Context::redisInit(std::string_view cluster, std::string_view username,
+                              std::string_view password, int timeout_milliseconds) {
+  auto cluster_string = std::string(cluster.substr(0, cluster.find('?')));
+  const auto thread_local_cluster = clusterManager().getThreadLocalCluster(cluster_string);
+  if (thread_local_cluster == nullptr) {
+    return WasmResult::BadArgument;
+  }
+
+  Redis::AsyncClientConfig config(std::string(username), std::string(password),
+                                  timeout_milliseconds, Http::Utility::parseQueryString(cluster));
+  thread_local_cluster->redisAsyncClient().initialize(config);
+
+  return WasmResult::Ok;
+}
+
+WasmResult Context::redisCall(std::string_view cluster, std::string_view query,
+                              uint32_t* token_ptr) {
+  auto cluster_string = std::string(cluster.substr(0, cluster.find('?')));
+  const auto thread_local_cluster = clusterManager().getThreadLocalCluster(cluster_string);
+  if (thread_local_cluster == nullptr) {
+    return WasmResult::BadArgument;
+  }
+
+  uint32_t token = wasm()->nextRedisCallId();
+  auto& handler = redis_request_[token];
+  handler.context_ = this;
+  handler.token_ = token;
+
+  auto redis_request = thread_local_cluster->redisAsyncClient().send(std::string(query), handler);
+  if (!redis_request) {
+    redis_request_.erase(token);
+    return WasmResult::InternalFailure;
+  }
+  handler.request_ = redis_request;
+  *token_ptr = token;
+  return WasmResult::Ok;
+}
+
+void Context::onRedisCallSuccess(uint32_t token, std::string&& response) {
+  if (isFailed()) {
+    redis_request_.erase(token);
+    return;
+  }
+  if (proxy_wasm::current_context_ != nullptr) {
+    // We are in a reentrant call, so defer.
+    wasm()->addAfterVmCallAction([this, token, response = std::move(response)]() mutable {
+      onRedisCallSuccess(token, std::move(response));
+    });
+    return;
+  }
+
+  auto handler = redis_request_.find(token);
+  if (handler == redis_request_.end()) {
+    return;
+  }
+
+  uint32_t body_size = response.size();
+  redis_call_response_ = std::move(response);
+  // Deferred "after VM call" actions are going to be executed upon returning from
+  // ContextBase::*, which might include deleting Context object via proxy_done().
+  wasm()->addAfterVmCallAction([this, handler] {
+    redis_call_response_.clear();
+    redis_request_.erase(handler);
+  });
+  proxy_wasm::ContextBase::onRedisCallResponse(
+      token, static_cast<uint32_t>(proxy_wasm::RedisStatus::Ok), body_size);
+}
+
+void Context::onRedisCallFailure(uint32_t token) {
+  if (isFailed()) {
+    redis_request_.erase(token);
+    return;
+  }
+  if (proxy_wasm::current_context_ != nullptr) {
+    // We are in a reentrant call, so defer.
+    wasm()->addAfterVmCallAction([this, token] { onRedisCallFailure(token); });
+    return;
+  }
+
+  auto handler = redis_request_.find(token);
+  if (handler == redis_request_.end()) {
+    return;
+  }
+  status_code_ = static_cast<uint32_t>(WasmResult::BrokenConnection);
+  status_message_ = "reset";
+  // Deferred "after VM call" actions are going to be executed upon returning from
+  // ContextBase::*, which might include deleting Context object via proxy_done().
+  wasm()->addAfterVmCallAction([this, handler] {
+    status_message_ = "";
+    redis_request_.erase(handler);
+  });
+  proxy_wasm::ContextBase::onRedisCallResponse(
+      token, static_cast<uint32_t>(proxy_wasm::RedisStatus::NetworkError), 0);
+}
+#endif
 
 WasmResult Context::grpcCall(std::string_view grpc_service, std::string_view service_name,
                              std::string_view method_name, const Pairs& initial_metadata,
@@ -1334,6 +1435,11 @@ Context::~Context() {
   for (auto& p : grpc_stream_) {
     p.second.stream_->resetStream();
   }
+#if defined(SHOPEE)
+  for (auto& p : redis_request_) {
+    p.second.request_->cancel();
+  }
+#endif
 }
 
 Network::FilterStatus convertNetworkFilterStatus(proxy_wasm::FilterStatus status) {
